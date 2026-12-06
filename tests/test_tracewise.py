@@ -395,3 +395,32 @@ def test_changelog_formats(tmp_path):
     assert [x["version"] for x in r] == ["2.0.0", "1.0.0"]
     assert r[0]["date"] == "2024-01-02" and r[1]["date"] == "2023-05-01"
     assert r[0]["notes"][0].endswith("continued line")
+
+
+def test_keep_reindex_sweeps_deleted_code(repo, tmp_path):
+    """Re-indexing over an existing graph (--keep) must not leave deleted code behind.
+
+    Regression: the code layer was upsert-only, so after renaming tax() to levy() and
+    re-indexing with reset=False, `tax` was still in the graph and impact("tax") reported
+    callers for a function that no longer existed.
+    """
+    import shutil
+    from tracewise.ingest import ingest
+    from tracewise import tools as T
+    src = Path(T.Trace(repo).q("MATCH (r:Repo) RETURN r.path AS p")[0]["p"])
+    copy = tmp_path / "shop3"
+    shutil.copytree(src, copy)
+    name = repo + "-keep"
+    try:
+        ingest(copy, name, log=lambda *a: None)
+        p = copy / "src/shop/pricing.py"
+        p.write_text(p.read_text().replace("def tax(", "def levy(").replace("tax(amount)", "levy(amount)"))
+        git(copy, "commit", "-q", "-am", "rename tax to levy")
+        stats = ingest(copy, name, reset=False, log=lambda *a: None)
+        names = {r["n"] for r in T.Trace(name).q("MATCH (f:Function) RETURN f.name AS n")}
+        assert "levy" in names and "tax" not in names
+        assert stats["code"]["swept"]["functions"] >= 1
+        assert not T.Trace(name).q("MATCH (a)-[:CALLS]->(b:Function {name: 'tax'}) RETURN a")
+        assert T.impact(name, "levy")["result"]["affected_functions"] >= 2
+    finally:
+        db.repo_graph(name).delete()
