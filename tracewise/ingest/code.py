@@ -402,8 +402,15 @@ class CodeIndex:
 
 
 # ------------------------------------------------------------------ loading
-def load_code(g, index: CodeIndex) -> dict:
+def load_code(g, index: CodeIndex, run: str | None = None) -> dict:
+    """Upsert the code layer, stamping every node and edge with ``run``, then sweep what this run didn't write.
+
+    Without the sweep, re-indexing over an existing graph (``--keep``) leaves deleted or renamed
+    functions behind, and the agent keeps answering about code that no longer exists.
+    """
+    import uuid
     from ..db import batched
+    run = run or uuid.uuid4().hex
 
     mods = [
         {"name": m.name, "path": m.path, "is_package": m.is_package, "is_test": m.is_test,
@@ -415,8 +422,8 @@ def load_code(g, index: CodeIndex) -> dict:
             """UNWIND $rows AS r
                MERGE (m:Module {path: r.path})
                SET m.name = r.name, m.is_package = r.is_package, m.is_test = r.is_test,
-                   m.loc = r.loc, m.doc = r.doc, m.exists = true""",
-            {"rows": b},
+                   m.loc = r.loc, m.doc = r.doc, m.exists = true, m.run = $run""",
+            {"rows": b, "run": run},
         )
     classes = [
         {"qname": c.qname, "name": c.name, "path": c.path, "line": c.line, "end_line": c.end_line,
@@ -428,9 +435,9 @@ def load_code(g, index: CodeIndex) -> dict:
             """UNWIND $rows AS r
                MATCH (m:Module {path: r.path})
                MERGE (c:Class {qname: r.qname})
-               SET c.name = r.name, c.path = r.path, c.line = r.line, c.end_line = r.end_line, c.doc = r.doc
-               MERGE (m)-[:DEFINES]->(c)""",
-            {"rows": b},
+               SET c.name = r.name, c.path = r.path, c.line = r.line, c.end_line = r.end_line, c.doc = r.doc, c.run = $run
+               MERGE (m)-[d:DEFINES]->(c) SET d.run = $run""",
+            {"rows": b, "run": run},
         )
     funcs = [
         {"qname": f.qname, "name": f.name, "path": f.path, "line": f.line, "end_line": f.end_line,
@@ -444,27 +451,27 @@ def load_code(g, index: CodeIndex) -> dict:
                MERGE (f:Function {qname: r.qname})
                SET f.name = r.name, f.path = r.path, f.line = r.line, f.end_line = r.end_line,
                    f.doc = r.doc, f.is_test = r.is_test, f.is_async = r.is_async,
-                   f.signature = r.signature, f.loc = r.loc, f.is_method = r.cls IS NOT NULL
+                   f.signature = r.signature, f.loc = r.loc, f.is_method = r.cls IS NOT NULL, f.run = $run
                WITH f, r
                MATCH (m:Module {path: r.path})
-               MERGE (m)-[:DEFINES]->(f)""",
-            {"rows": b},
+               MERGE (m)-[d:DEFINES]->(f) SET d.run = $run""",
+            {"rows": b, "run": run},
         )
     meth = [{"c": f.cls, "f": f.qname} for f in index.funcs.values() if f.cls]
     for b in batched(meth):
         g.query(
             """UNWIND $rows AS r
                MATCH (c:Class {qname: r.c}), (f:Function {qname: r.f})
-               MERGE (c)-[:HAS_METHOD]->(f)""",
-            {"rows": b},
+               MERGE (c)-[h:HAS_METHOD]->(f) SET h.run = $run""",
+            {"rows": b, "run": run},
         )
     inh = [{"a": c.qname, "b": b} for c in index.classes.values() for b in c.bases]
     if inh:
         g.query(
             """UNWIND $rows AS r
                MATCH (a:Class {qname: r.a}), (b:Class {qname: r.b})
-               MERGE (a)-[:INHERITS]->(b)""",
-            {"rows": inh},
+               MERGE (a)-[e:INHERITS]->(b) SET e.run = $run""",
+            {"rows": inh, "run": run},
         )
     imps = [
         {"a": m.path, "b": index.modules[t].path}
@@ -474,27 +481,58 @@ def load_code(g, index: CodeIndex) -> dict:
         g.query(
             """UNWIND $rows AS r
                MATCH (a:Module {path: r.a}), (b:Module {path: r.b})
-               MERGE (a)-[:IMPORTS]->(b)""",
-            {"rows": b},
+               MERGE (a)-[e:IMPORTS]->(b) SET e.run = $run""",
+            {"rows": b, "run": run},
         )
     calls = [{"a": a, "b": b, "c": c} for (a, b), c in index.calls.items()]
     for b in batched(calls, 1000):
         g.query(
             """UNWIND $rows AS r
                MATCH (a:Function {qname: r.a}), (b:Function {qname: r.b})
-               MERGE (a)-[e:CALLS]->(b) SET e.confidence = r.c""",
-            {"rows": b},
+               MERGE (a)-[e:CALLS]->(b) SET e.confidence = r.c, e.run = $run""",
+            {"rows": b, "run": run},
         )
     inst = [{"a": a, "b": b, "c": c} for (a, b), c in index.instantiates.items()]
     for b in batched(inst, 1000):
         g.query(
             """UNWIND $rows AS r
                MATCH (a:Function {qname: r.a}), (b:Class {qname: r.b})
-               MERGE (a)-[e:INSTANTIATES]->(b) SET e.confidence = r.c""",
-            {"rows": b},
+               MERGE (a)-[e:INSTANTIATES]->(b) SET e.confidence = r.c, e.run = $run""",
+            {"rows": b, "run": run},
         )
+    swept = sweep_code(g, run)
     return {
+        "swept": swept,
         "modules": len(mods), "classes": len(classes), "functions": len(funcs),
         "calls": len(calls), "calls_exact": sum(1 for c in index.calls.values() if c == "exact"),
         "instantiates": len(inst), "imports": len(imps), "inherits": len(inh),
     }
+
+
+CODE_EDGES = ("DEFINES", "HAS_METHOD", "INHERITS", "IMPORTS", "CALLS", "INSTANTIATES")
+
+
+def sweep_code(g, run: str) -> dict:
+    """Remove code-layer facts that the index run ``run`` did not write.
+
+    Functions and classes that disappeared are deleted with their edges. Modules stay (commit
+    history still points at them) but are marked ``exists = false``, the same state a deleted
+    file has after a full rebuild. Code edges between surviving nodes that this run didn't
+    re-create (a call that was removed, say) are deleted too.
+    """
+    def n(q):
+        r = g.query(q, {"run": run}).result_set
+        return r[0][0] if r else 0
+    out = {
+        "functions": n("""MATCH (f:Function) WHERE f.run IS NULL OR f.run <> $run
+                          WITH collect(f) AS fs UNWIND fs AS f DETACH DELETE f RETURN size(fs)"""),
+        "classes": n("""MATCH (c:Class) WHERE c.run IS NULL OR c.run <> $run
+                        WITH collect(c) AS cs UNWIND cs AS c DETACH DELETE c RETURN size(cs)"""),
+        "modules": n("""MATCH (m:Module) WHERE m.exists = true AND (m.run IS NULL OR m.run <> $run)
+                        SET m.exists = false RETURN count(m)"""),
+        "edges": 0,
+    }
+    for t in CODE_EDGES:
+        out["edges"] += n(f"""MATCH ()-[e:{t}]->() WHERE e.run IS NULL OR e.run <> $run
+                              WITH collect(e) AS es UNWIND es AS e DELETE e RETURN size(es)""")
+    return out
